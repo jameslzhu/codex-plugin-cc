@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf '%s\n' \
+    'Usage: codex-lane --which' \
+    '       codex-lane task [--write] --cwd <dir> --prompt-file <file> [--model M] [--effort E] [--resume-last]' \
+    '       codex-lane adversarial-review --cwd <dir> [--base <ref>] [--model M] <focus…>' >&2
+  exit 2
+}
+
+script=$(readlink -f -- "$0")
+plugin_root=${script%/bin/*}
+companion=${CODEX_LANE_COMPANION:-$plugin_root/scripts/codex-companion.mjs}
+command=${1:-}
+case "$command" in
+  --which)
+    [[ $# == 1 ]] || usage
+    readlink -f -- "$companion"
+    exit
+    ;;
+  task) model=gpt-6.2-sol ;;
+  adversarial-review) model=gpt-6.2-astra ;;
+  *) usage ;;
+esac
+shift
+
+cwd= prompt_file= base= effort=medium
+write=0 resume=0
+focus=()
+while (($#)); do
+  case "$1" in
+    --cwd|--model|--prompt-file|--effort|--base)
+      [[ -n ${2:-} && $2 != --* ]] || usage
+      case "$1" in
+        --cwd) cwd=$2 ;;
+        --model) model=$2 ;;
+        --prompt-file) [[ $command == task ]] || usage; prompt_file=$2 ;;
+        --effort) [[ $command == task ]] || usage; effort=$2 ;;
+        --base) [[ $command == adversarial-review ]] || usage; base=$2 ;;
+      esac
+      shift
+      ;;
+    --write) [[ $command == task ]] || usage; write=1 ;;
+    --resume-last) [[ $command == task ]] || usage; resume=1 ;;
+    --) [[ $command == adversarial-review ]] || usage; shift; focus+=("$@"); break ;;
+    -*) usage ;;
+    *) [[ $command == adversarial-review ]] || usage; focus+=("$1") ;;
+  esac
+  shift
+done
+
+[[ -n $cwd ]] || usage
+args=("$command" --json --model "$model")
+if [[ $command == task ]]; then
+  [[ -n $prompt_file ]] || usage
+  args+=(--effort "$effort" --cwd "$cwd" --prompt-file "$prompt_file")
+  if ((write)); then
+    if ! git_dir=$(git -C "$cwd" rev-parse --absolute-git-dir) ||
+       ! common_dir=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir) ||
+       [[ $git_dir == "$common_dir" ]]; then
+      printf 'codex-lane: --write requires a linked worktree\n' >&2
+      exit 2
+    fi
+    args+=(--write)
+  fi
+  if ((resume)); then
+    args+=(--resume-last)
+  fi
+else
+  ((${#focus[@]})) || usage
+  args+=(--cwd "$cwd")
+  if [[ -n $base ]]; then
+    args+=(--base "$base")
+  fi
+  args+=(-- "${focus[@]}")
+fi
+
+state=${CODEX_LANE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/codex-lane}
+[[ $state == /* ]] || state=$PWD/$state
+printf -v timestamp '%(%Y%m%dT%H%M%S)T' -1
+result=$state/$timestamp-$$.json
+(umask 077; mkdir -p -- "$state"; : > "$result")
+
+if node -- "$companion" "${args[@]}" > "$result"; then
+  :
+else
+  status=$?
+  printf 'codex-lane: companion exited with status %s\n' "$status" >&2
+  printf 'result: %s\n' "$result"
+  exit "$status"
+fi
+
+if ! node --input-type=module - "$command" "$result" "$plugin_root" <<'JS'
+import { readFileSync, writeSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [command, file, root] = process.argv.slice(2);
+function fail(message) {
+  writeSync(2, `codex-lane: ${message}\n`);
+  process.exit(1);
+}
+
+let payload;
+try {
+  payload = JSON.parse(readFileSync(file, "utf8"));
+} catch {
+  fail("companion output is not valid JSON");
+}
+
+const task = command === "task";
+const status = task ? payload?.status : payload?.codex?.status;
+if (!Number.isInteger(status)) fail("companion JSON is missing a numeric status");
+if (status !== 0) fail(`companion reported status ${status}`);
+
+let message = payload.rawOutput ?? "";
+if (!task) {
+  const { renderReviewResult } = await import(pathToFileURL(`${root}/scripts/lib/render.mjs`));
+  message = renderReviewResult(
+    { parsed: payload.result, rawOutput: payload.rawOutput, parseError: payload.parseError },
+    { reviewLabel: payload.review, targetLabel: payload.target?.label, reasoningSummary: payload.reasoningSummary }
+  );
+}
+
+if (typeof message !== "string") fail("companion JSON is missing a text final message");
+writeSync(1, `status: ${status}\nthread: ${payload.threadId ?? ""}\nresult: ${file}\n--- final message ---\n`);
+writeSync(1, message.endsWith("\n") ? message : `${message}\n`);
+JS
+then
+  printf 'result: %s\n' "$result"
+  exit 1
+fi
+
+if [[ $command == task ]]; then
+  printf '%s\n' '--- changes ---'
+  git -C "$cwd" status --porcelain
+  git -C "$cwd" diff --stat
+fi
