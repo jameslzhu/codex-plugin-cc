@@ -125,8 +125,11 @@ repeated here.
   with `git status --porcelain` and `git diff --stat`.
 - It refuses `--write` unless `--cwd` is a linked worktree, which enforces
   the worktree anti-goal. `--which` prints the resolved companion path.
-- If the companion fails or prints non-JSON, it prints the error and the
-  saved path, exits non-zero, and prints no projection.
+- On any failure it prints the error, the saved result path, the newest
+  companion job log path and that log's last 20 lines, and no projection.
+  A relative `--prompt-file` resolves against the caller's directory.
+- Exit codes: 2 for a usage error, a refusal, or a missing prompt file; 1 for
+  non-JSON output or a failed status; otherwise the companion's own exit code.
 - Environment: `CODEX_LANE_COMPANION` overrides the companion path (tests);
   `CODEX_LANE_STATE` overrides the save directory (default
   `${XDG_STATE_HOME:-$HOME/.local/state}/codex-lane/`).

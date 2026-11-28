@@ -28,12 +28,15 @@ paraphrasing or softening them is the main way this goes wrong.
    network and cannot commit, so a Codex failure naming the network or a
    read-only path is a sandbox artifact until you reproduce it. Read full
    diffs only for interface files, files outside the owned list, or failures.
-6. Commit the accepted changes in the worktree with your attribution and
-   merge. Otherwise send one follow-up with `--resume-last` and a short
-   prompt, or take the work over.
+6. Commit the accepted changes in the worktree with an
+   `Assisted-by: Codex/<model>` trailer plus your own attribution, and
+   merge. Otherwise take the work over, or send one follow-up: rerun the same
+   command (`--write --cwd`) with `--resume-last` and a new prompt file. The
+   wrapper takes no positional prompt.
 
 Treat the run as `needs-review` when the final message is not a `HANDOFF`,
-when the wrapper exits non-zero, or when a failure matches step 5.
+when the wrapper exits non-zero (it prints the job log tail), or when a
+failure matches step 5.
 
 ## Review
 
@@ -43,5 +46,6 @@ question. Do not pass `--effort`.
 
 ## Defaults
 
-`task` runs `gpt-6.2-sol` at medium effort; `--model` and `--effort`
-override. The wrapper refuses `--write` outside a linked worktree.
+`task` runs `gpt-6.2-sol` at medium effort and `adversarial-review` runs
+`gpt-6.2-astra`; `--model` overrides both, `--effort` overrides `task`. The wrapper refuses
+`--write` outside a linked worktree.
