@@ -128,15 +128,7 @@ function setup(t) {
       console.log("oops");
     } else {
       const status = process.env.STUB_MODE === "failed-status" ? 4 : 0;
-      const review = {
-        verdict: "needs-attention", summary: "Check input validation.", next_steps: [],
-        findings: [{ severity: "high", title: "Missing validation", body: "Validate the input.",
-          file: "tracked.txt", line_start: 1, line_end: 1 }]
-      };
-      const payload = argv[0] === "task"
-        ? { status, threadId: "thread-123", rawOutput: ${JSON.stringify(rawOutput)} }
-        : { codex: { status }, threadId: "thread-123", review: "Adversarial Review",
-            target: { label: "working tree diff" }, result: review, rawOutput: JSON.stringify(review) };
+      const payload = { status, threadId: "thread-123", rawOutput: ${JSON.stringify(rawOutput)} };
       console.log(JSON.stringify(payload));
     }
   `);
@@ -259,32 +251,6 @@ test("rejects a prompt missing from the caller before invoking the companion", (
   assert.ok(!fs.existsSync(argvFile));
 });
 
-test("review never gets effort and projects rendered findings", (t) => {
-  const { cwd, run, readArgv } = setup(t);
-  const result = run(["adversarial-review", "--cwd", cwd, "focus", "text"]);
-  assert.equal(result.status, 0, result.stderr);
-  const argv = readArgv();
-  assert.deepEqual(argv.slice(0, 6), [
-    "adversarial-review", "--json", "--model", "gpt-6.2-astra", "--cwd", cwd
-  ]);
-  assert.deepEqual(argv.slice(-2), ["focus", "text"]);
-  assert.ok(!argv.includes("--effort"));
-  assert.match(result.stdout, /^status: 0\nthread: thread-123\nresult: .+\n--- final message ---\n/);
-  assert.match(result.stdout, /- \[high\] Missing validation \(tracked\.txt:1\)/);
-  assert.doesNotMatch(result.stdout, /--- changes ---/);
-});
-
-test("review forwards explicit model and base", (t) => {
-  const { cwd, run, readArgv } = setup(t);
-  const result = run(["adversarial-review", "--cwd", cwd, "--base", "main", "--model", "X", "focus text"]);
-  assert.equal(result.status, 0, result.stderr);
-  const argv = readArgv();
-  assert.deepEqual(argv.slice(0, 8), [
-    "adversarial-review", "--json", "--model", "X", "--cwd", cwd, "--base", "main"
-  ]);
-  assert.equal(argv.at(-1), "focus text");
-});
-
 test("refuses write in a main checkout and its subdirectory", (t) => {
   const { cwd, prompt, run, argvFile } = setup(t);
   const subdir = path.join(cwd, "sub");
@@ -361,13 +327,21 @@ test("reports a failed payload even if the companion exits zero", (t) => {
 });
 
 test("rejects unsupported commands and options", (t) => {
-  const { cwd, run, argvFile } = setup(t);
-  for (const args of [["review"], ["adversarial-review", "--cwd", cwd, "--effort", "high", "focus"]]) {
+  const { run, task, argvFile } = setup(t);
+  for (const args of [["review"], [...task, "--base", "main"]]) {
     const result = run(args);
     assert.equal(result.status, 2);
     assert.match(result.stderr, /usage/i);
     assert.ok(!fs.existsSync(argvFile));
   }
+});
+
+test("rejects adversarial-review before invoking the companion", (t) => {
+  const { cwd, run, argvFile } = setup(t);
+  const result = run(["adversarial-review", "--cwd", cwd, "focus text"]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /usage/i);
+  assert.ok(!fs.existsSync(argvFile));
 });
 
 test("finds the companion via a symlink with spaces", (t) => {
