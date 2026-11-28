@@ -142,11 +142,13 @@ function setup(t) {
   `);
 
   function runOptions(mode) {
+    // Only the broker modes set CLAUDE_PLUGIN_DATA; others must not inherit it.
+    const { CLAUDE_PLUGIN_DATA: _inherited, ...baseEnv } = process.env;
     return {
       ...capture,
       cwd: tmp,
       env: {
-        ...process.env,
+        ...baseEnv,
         TMPDIR: tmp,
         ...(mode.startsWith("broker-") ? { CLAUDE_PLUGIN_DATA: path.join(tmp, "plugin data") } : {}),
         CODEX_LANE_COMPANION: companion,

@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "1.0.6",
+  "version": "1.0.6-subpowers.1",
   "description": "Hand one bounded implementation or review from a Claude Code Coordinator to Codex through the codex-lane wrapper.",
   "author": {
     "name": "OpenAI"

@@ -66,8 +66,8 @@ These are failures even if everything else works.
 - The runtime's `--background` detaches and returns a job id; results then
   come only from `status` and `result`, which costs Claude tokens to poll.
   The lane runs `task` in the foreground instead and relies on Claude Code's
-  background Bash. A run lasts at most about two hours, and the upstream
-  SessionEnd hook ends it with the Claude session.
+  background Bash with a two-hour timeout. A run ends with the Claude
+  session; see "State dir and SessionEnd" below.
 - Tasks run with `approvalPolicy: never`. Spike, 2026-11-28, in a linked
   worktree: Codex could create files, but `git commit` failed
   (`.git/worktrees/<name>/index.lock`: read-only file system) and the network
@@ -129,7 +129,10 @@ repeated here.
   companion job log path and that log's last 20 lines, and no projection.
   A relative `--prompt-file` resolves against the caller's directory.
 - Exit codes: 2 for a usage error, a refusal, or a missing prompt file; 1 for
-  non-JSON output or a failed status; otherwise the companion's own exit code.
+  non-JSON output or a failed status; 129, 130 or 143 when interrupted by
+  HUP, INT or TERM; otherwise the companion's own exit code.
+- After each run it stops the broker for its workspace, so run one Codex lane
+  per worktree at a time.
 - Environment: `CODEX_LANE_COMPANION` overrides the companion path (tests);
   `CODEX_LANE_STATE` overrides the save directory (default
   `${XDG_STATE_HOME:-$HOME/.local/state}/codex-lane/`).
@@ -168,7 +171,13 @@ Observed 2026-11-28 with Claude Code 2.1.332, loading the fork with
   `running` with a dead pid. Whether the hook or Claude Code killed the
   processes was not separated.
 - `codex-lane task --resume-last` found the previous thread in the same
-  worktree and state dir.
+  worktree and state dir, after a run that finished.
+- After an interrupted run (timeout, TaskStop, SIGTERM) the job record stays
+  `running`. In the same session `--resume-last` then fails with an error
+  that points at `/codex:status`, which this fork removed; in a new session
+  it finds no thread. Follow up only after an uninterrupted run in the same
+  session; otherwise start a fresh task. Adding a cancel path to the wrapper
+  is left for later.
 
 ## Differences from upstream
 
@@ -183,13 +192,16 @@ Deleted:
 
 Added:
 
-- `plugins/codex/bin/codex-lane` and `tests/codex-lane.test.mjs`
+- `plugins/codex/bin/codex-lane` (which also stops the workspace's broker
+  after each run) and `tests/codex-lane.test.mjs`
 - `plugins/codex/skills/delegating-to-codex/SKILL.md`
 - this README and a fork entry in `plugins/codex/CHANGELOG.md`
 
-Changed: `plugins/codex/hooks/hooks.json` (description and `Stop` removal) and
-the description in `plugins/codex/.claude-plugin/plugin.json`. Nothing is
-renamed. LICENSE and NOTICE are kept.
+Changed: `plugins/codex/hooks/hooks.json` (description and `Stop` removal),
+the description and version (`1.0.6-subpowers.1`) in
+`plugins/codex/.claude-plugin/plugin.json`, and `tests/helpers.mjs`, which now
+shuts down brokers and removes temp directories after each test file.
+Nothing is renamed. LICENSE and NOTICE are kept.
 
 `prompts/` stays whole because the review path loads it. The runtime's
 `setup --enable-review-gate` and `stop-review-gate-hook.mjs` remain in
@@ -210,7 +222,9 @@ git diff --quiet upstream/main -- plugins/codex/scripts plugins/codex/schemas \
 Resolve conflicts only in wrapper files (the list above). The last command
 must exit 0; if it does not, a runtime file diverged and the merge is wrong.
 Run the tests with the three variables unset: inside a Claude Code session
-they point at an installed plugin's state and make four state-dir tests fail.
+they point at an installed plugin's state and make three or four upstream
+status, result and state-dir tests fail, because those assume the variables
+are unset. The lane's own tests do not depend on them.
 Re-check that `prompts/` and `schemas/` still match what the wrapper expects
 after a merge that changes them.
 
@@ -225,9 +239,27 @@ after a merge that changes them.
 
 The fork is installed through an entry in the author's `jamzhu` marketplace
 as `codex@jamzhu`. It registers the same `codex:` names as
-`codex@openai-codex`, so disable the upstream plugin before enabling it.
-Codex must be installed and logged in (`npm install -g @openai/codex`, then
-`codex login`); Node.js 18.18 or later.
+`codex@openai-codex`, so the upstream plugin must go first.
+
+Requirements: Node.js 18.18 or later; git 2.31 or later (the wrapper uses
+`--path-format=absolute`); GNU `readlink` (`-e`), so Linux, not macOS; Codex
+installed and logged in (`npm install -g @openai/codex`, then `codex login`).
+
+Order:
+
+1. Merge the fork PR into `main` of `jameslzhu/codex-plugin-cc`.
+2. Merge the agents repo's `feat/codex-marketplace` (the marketplace entry,
+   which points at the fork's `main`) and run `chezmoi apply`.
+3. `claude plugin marketplace update jamzhu`.
+4. Disable or uninstall `codex@openai-codex`.
+5. `claude plugin install codex@jamzhu`.
+
+Codex also needs Subpowers so it loads `subpowers:worker` natively:
+
+```bash
+codex plugin marketplace add ~/.agents
+codex plugin add subpowers@jamzhu
+```
 
 ## License
 
