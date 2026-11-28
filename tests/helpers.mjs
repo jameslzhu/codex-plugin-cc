@@ -28,26 +28,28 @@ function isAlive(pid) {
 // The runtime starts one detached broker (and its app-server child) per
 // workspace and nothing else stops it, so shut each one down before the
 // directories go away. Brokers started by the tests are recorded in
-// `<state dir>/broker.json`: under the fallback state root for a workspace
-// the tests created, or under `<temp dir>/state` when a test set
-// CLAUDE_PLUGIN_DATA to one of its temp dirs.
+// `<state dir>/broker.json`: under the ambient CLAUDE_PLUGIN_DATA when one is
+// set, else the fallback state root, or under `<temp dir>/state` when a test
+// set CLAUDE_PLUGIN_DATA to one of its temp dirs.
 function findBrokerSessionFiles(dirs) {
   const stateDirs = new Set();
   const savedPluginData = process.env.CLAUDE_PLUGIN_DATA;
-  delete process.env.CLAUDE_PLUGIN_DATA;
-  try {
-    for (const dir of dirs) {
+  for (const dir of dirs) {
+    // The state dir under an ambient CLAUDE_PLUGIN_DATA (if any), then the fallback one.
+    stateDirs.add(resolveStateDir(dir));
+    delete process.env.CLAUDE_PLUGIN_DATA;
+    try {
       stateDirs.add(resolveStateDir(dir));
-      const pluginDataState = path.join(dir, "state");
-      if (fs.existsSync(pluginDataState)) {
-        for (const entry of fs.readdirSync(pluginDataState)) {
-          stateDirs.add(path.join(pluginDataState, entry));
-        }
+    } finally {
+      if (savedPluginData !== undefined) {
+        process.env.CLAUDE_PLUGIN_DATA = savedPluginData;
       }
     }
-  } finally {
-    if (savedPluginData !== undefined) {
-      process.env.CLAUDE_PLUGIN_DATA = savedPluginData;
+    const pluginDataState = path.join(dir, "state");
+    if (fs.existsSync(pluginDataState)) {
+      for (const entry of fs.readdirSync(pluginDataState)) {
+        stateDirs.add(path.join(pluginDataState, entry));
+      }
     }
   }
   return { stateDirs, files: [...stateDirs].map((dir) => path.join(dir, "broker.json")).filter((file) => fs.existsSync(file)) };
