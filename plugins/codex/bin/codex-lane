@@ -54,7 +54,11 @@ done
 args=("$command" --json --model "$model")
 if [[ $command == task ]]; then
   [[ -n $prompt_file ]] || usage
-  args+=(--effort "$effort" --cwd "$cwd" --prompt-file "$prompt_file")
+  if ! resolved_prompt=$(readlink -e -- "$prompt_file") || [[ ! -f $resolved_prompt ]]; then
+    printf 'codex-lane: prompt file not found: %s\n' "$prompt_file" >&2
+    exit 2
+  fi
+  args+=(--effort "$effort" --cwd "$cwd" --prompt-file "$resolved_prompt")
   if ((write)); then
     if ! git_dir=$(git -C "$cwd" rev-parse --absolute-git-dir) ||
        ! common_dir=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir) ||
@@ -82,12 +86,43 @@ printf -v timestamp '%(%Y%m%dT%H%M%S)T' -1
 result=$state/$timestamp-$$.json
 (umask 077; mkdir -p -- "$state"; : > "$result")
 
+report_failure() {
+  printf 'result: %s\n' "$result"
+  node --input-type=module - "$plugin_root" "$cwd" "$started" <<'JS' || :
+import { readdirSync, readFileSync, statSync, writeSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [root, cwd, started] = process.argv.slice(2);
+const { resolveJobsDir } = await import(pathToFileURL(`${root}/scripts/lib/state.mjs`));
+const jobs = resolveJobsDir(path.resolve(cwd));
+const cutoff = Math.floor(Number(started) * 1000);
+let newest;
+try {
+  for (const entry of readdirSync(jobs, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".log")) continue;
+    const file = path.join(jobs, entry.name);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat || (stat.birthtimeMs || stat.mtimeMs) < cutoff) continue;
+    if (!newest || stat.mtimeMs > newest.mtimeMs) newest = { file, mtimeMs: stat.mtimeMs };
+  }
+  if (newest) {
+    const lines = readFileSync(newest.file, "utf8").replace(/\n$/, "").split("\n");
+    writeSync(2, `job log: ${newest.file}\n${lines.slice(-20).join("\n")}\n`);
+  }
+} catch (error) {
+  if (error.code !== "ENOENT") writeSync(2, `codex-lane: could not read job log: ${error.message}\n`);
+}
+JS
+}
+
+started=$EPOCHREALTIME
 if node -- "$companion" "${args[@]}" > "$result"; then
   :
 else
   status=$?
   printf 'codex-lane: companion exited with status %s\n' "$status" >&2
-  printf 'result: %s\n' "$result"
+  report_failure
   exit "$status"
 fi
 
@@ -127,7 +162,7 @@ writeSync(1, `status: ${status}\nthread: ${payload.threadId ?? ""}\nresult: ${fi
 writeSync(1, message.endsWith("\n") ? message : `${message}\n`);
 JS
 then
-  printf 'result: %s\n' "$result"
+  report_failure
   exit 1
 fi
 

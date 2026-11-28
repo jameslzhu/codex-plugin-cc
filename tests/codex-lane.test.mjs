@@ -3,12 +3,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
 
 const plugin = fileURLToPath(new URL("../plugins/codex/", import.meta.url));
 const wrapper = path.join(plugin, "bin", "codex-lane");
+const stateModule = pathToFileURL(path.join(plugin, "scripts", "lib", "state.mjs")).href;
 const rawOutput = "Task finished.\nSecond line.";
 const capture = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] };
 
@@ -36,11 +37,23 @@ function setup(t) {
   fs.writeFileSync(prompt, "Do the task.\n");
   fs.writeFileSync(companion, `
     import fs from "node:fs";
+    import path from "node:path";
+    import { resolveJobsDir } from ${JSON.stringify(stateModule)};
     const argv = process.argv.slice(2);
     fs.writeFileSync(process.env.STUB_ARGV_FILE, JSON.stringify(argv));
     if (process.env.STUB_MODE === "failure") {
       fs.writeSync(2, "stub failed\\n");
       process.exit(3);
+    }
+    if (["turn-failed", "invalid", "failed-status"].includes(process.env.STUB_MODE)) {
+      const jobs = resolveJobsDir(argv[argv.indexOf("--cwd") + 1]);
+      fs.mkdirSync(jobs, { recursive: true });
+      const earlier = path.join(jobs, "earlier.log");
+      fs.writeFileSync(earlier, "Earlier job log\\n");
+      fs.utimesSync(earlier, new Date(0), new Date(0));
+      const lines = Array.from({ length: 21 }, (_, index) => "progress " + (index + 1));
+      fs.writeFileSync(path.join(jobs, "failed turn.log"), [...lines, "Codex turn failed: missing login", ""].join("\\n"));
+      if (process.env.STUB_MODE === "turn-failed") process.exit(1);
     }
     if (process.env.STUB_MODE === "invalid") {
       console.log("oops");
@@ -62,8 +75,10 @@ function setup(t) {
   function run(args, mode = "success") {
     const result = spawnSync(wrapper, args, {
       ...capture,
+      cwd: tmp,
       env: {
         ...process.env,
+        TMPDIR: tmp,
         CODEX_LANE_COMPANION: companion,
         CODEX_LANE_STATE: state,
         STUB_ARGV_FILE: argvFile,
@@ -88,6 +103,16 @@ function savedOutput(result, state) {
   return fs.readFileSync(resultPath, "utf8");
 }
 
+function assertFailureLog(result, tmp) {
+  const diagnostic = result.stdout + result.stderr;
+  const logPath = diagnostic.match(/^.*? (\/.*\/failed turn\.log)$/m)?.[1];
+  assert.ok(logPath?.startsWith(path.join(tmp, "codex-companion") + path.sep), diagnostic);
+  assert.ok(fs.existsSync(logPath), logPath);
+  assert.match(diagnostic, /^progress 3$/m);
+  assert.match(diagnostic, /^Codex turn failed: missing login$/m);
+  assert.doesNotMatch(diagnostic, /^(progress [12]|Earlier job log)$/m);
+}
+
 test("task passes defaults", (t) => {
   const { cwd, prompt, run, task, readArgv } = setup(t);
   const result = run(task);
@@ -106,6 +131,25 @@ test("explicit model and effort win and resume is forwarded", (t) => {
     "task", "--json", "--model", "X", "--effort", "high",
     "--cwd", cwd, "--prompt-file", prompt, "--resume-last"
   ]);
+});
+
+test("resolves a relative prompt against the caller rather than the task cwd", (t) => {
+  const { cwd, prompt, run, readArgv } = setup(t);
+  const relativePrompt = path.basename(prompt);
+  fs.writeFileSync(path.join(cwd, relativePrompt), "Stale worktree copy.\n");
+  const result = run(["task", "--cwd", cwd, "--prompt-file", relativePrompt]);
+  assert.equal(result.status, 0, result.stderr);
+  const argv = readArgv();
+  assert.equal(argv[argv.indexOf("--prompt-file") + 1], prompt);
+});
+
+test("rejects a prompt missing from the caller before invoking the companion", (t) => {
+  const { cwd, run, argvFile } = setup(t);
+  fs.writeFileSync(path.join(cwd, "missing.txt"), "Worktree copy.\n");
+  const result = run(["task", "--cwd", cwd, "--prompt-file", "missing.txt"]);
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /missing\.txt/);
+  assert.ok(!fs.existsSync(argvFile));
 });
 
 test("review never gets effort and projects rendered findings", (t) => {
@@ -170,27 +214,41 @@ test("projects task output and changes while saving the complete JSON", (t) => {
 
 test("reports a companion failure without projecting success", (t) => {
   const { run, task, state } = setup(t);
+  const previous = run(task, "turn-failed");
+  assert.equal(previous.status, 1, previous.stderr);
   const result = run(task, "failure");
   assert.equal(result.status, 3);
   assert.match(result.stderr, /stub failed/);
+  assert.doesNotMatch(result.stdout, /--- final message ---/);
+  assert.doesNotMatch(result.stdout + result.stderr, /failed turn\.log|missing login/);
+  assert.equal(savedOutput(result, state), "");
+});
+
+test("reports the newest job log and its last 20 lines when the companion exits 1", (t) => {
+  const { run, task, tmp, state } = setup(t);
+  const result = run(task, "turn-failed");
+  assert.equal(result.status, 1);
+  assertFailureLog(result, tmp);
   assert.doesNotMatch(result.stdout, /--- final message ---/);
   assert.equal(savedOutput(result, state), "");
 });
 
 test("reports non-JSON output and preserves it", (t) => {
-  const { run, task, state } = setup(t);
+  const { run, task, state, tmp } = setup(t);
   const result = run(task, "invalid");
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /JSON/);
+  assertFailureLog(result, tmp);
   assert.doesNotMatch(result.stdout, /--- final message ---/);
   assert.equal(savedOutput(result, state), "oops\n");
 });
 
 test("reports a failed payload even if the companion exits zero", (t) => {
-  const { run, task, state } = setup(t);
+  const { run, task, state, tmp } = setup(t);
   const result = run(task, "failed-status");
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /status 4/);
+  assertFailureLog(result, tmp);
   assert.doesNotMatch(result.stdout, /--- final message ---/);
   assert.equal(JSON.parse(savedOutput(result, state)).status, 4);
 });
