@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { makeTempDir } from "./helpers.mjs";
@@ -10,6 +12,7 @@ import { makeTempDir } from "./helpers.mjs";
 const plugin = fileURLToPath(new URL("../plugins/codex/", import.meta.url));
 const wrapper = path.join(plugin, "bin", "codex-lane");
 const stateModule = pathToFileURL(path.join(plugin, "scripts", "lib", "state.mjs")).href;
+const brokerModule = pathToFileURL(path.join(plugin, "scripts", "lib", "broker-lifecycle.mjs")).href;
 const rawOutput = "Task finished.\nSecond line.";
 const capture = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] };
 
@@ -19,9 +22,45 @@ function git(cwd, ...args) {
   assert.equal(result.status, 0, result.stderr);
 }
 
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    if (process.platform !== "linux") return true;
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+  } catch (error) {
+    if (["ESRCH", "ENOENT"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+async function waitFor(condition) {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, "timed out waiting for the broker fixture");
+    await setTimeout(20);
+  }
+}
+
 function setup(t) {
   const tmp = makeTempDir();
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fixturePath = path.join(tmp, "broker fixture.json");
+  const readFixture = () => JSON.parse(fs.readFileSync(fixturePath, "utf8"));
+  t.after(() => {
+    if (fs.existsSync(fixturePath)) {
+      const { pid, companionPid } = readFixture();
+      for (const child of [pid, companionPid]) {
+        if (isRunning(child)) {
+          try {
+            process.kill(child, "SIGKILL");
+          } catch (error) {
+            if (error.code !== "ESRCH") throw error;
+          }
+        }
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
   const cwd = path.join(tmp, "main checkout");
   const prompt = path.join(tmp, "prompt file.txt");
   const companion = path.join(tmp, "stub companion.mjs");
@@ -36,11 +75,41 @@ function setup(t) {
     "-c", "commit.gpgsign=false", "commit", "-m", "initial fixture");
   fs.writeFileSync(prompt, "Do the task.\n");
   fs.writeFileSync(companion, `
+    import { spawn } from "node:child_process";
     import fs from "node:fs";
     import path from "node:path";
-    import { resolveJobsDir } from ${JSON.stringify(stateModule)};
+    import { resolveJobFile, resolveJobsDir, resolveStateFile, saveState, writeJobFile } from ${JSON.stringify(stateModule)};
+    import { loadBrokerSession, saveBrokerSession } from ${JSON.stringify(brokerModule)};
     const argv = process.argv.slice(2);
+    if (argv[0] === "inspect-broker") {
+      fs.writeSync(1, JSON.stringify(loadBrokerSession(argv[1])));
+      process.exit(0);
+    }
     fs.writeFileSync(process.env.STUB_ARGV_FILE, JSON.stringify(argv));
+    if (process.env.STUB_MODE.startsWith("broker-")) {
+      const cwd = argv[argv.indexOf("--cwd") + 1];
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+      child.unref();
+      const sessionDir = fs.mkdtempSync(path.join(process.env.TMPDIR, "broker-"));
+      const pidFile = path.join(sessionDir, "broker.pid");
+      const logFile = path.join(sessionDir, "broker.log");
+      const endpoint = "unix:" + path.join(sessionDir, "broker.sock");
+      fs.writeFileSync(pidFile, String(child.pid));
+      fs.writeFileSync(logFile, "broker started\\n");
+      saveBrokerSession(cwd, { endpoint, pidFile, logFile, sessionDir, pid: child.pid });
+      const job = { id: "task-previous", status: "completed", threadId: "thread-resume", sessionId: "fixture-session" };
+      saveState(cwd, { jobs: [job] });
+      writeJobFile(cwd, job.id, job);
+      const snapshots = [resolveStateFile(cwd), resolveJobFile(cwd, job.id)]
+        .map((file) => [file, fs.readFileSync(file, "utf8")]);
+      const fixture = process.env.STUB_BROKER_FIXTURE;
+      fs.writeFileSync(fixture + ".tmp", JSON.stringify({
+        pid: child.pid, companionPid: process.pid, sessionDir, snapshots
+      }));
+      fs.renameSync(fixture + ".tmp", fixture);
+      if (process.env.STUB_MODE === "broker-failure") process.exit(3);
+      if (process.env.STUB_MODE === "broker-wait") await new Promise(() => setInterval(() => {}, 1000));
+    }
     if (process.env.STUB_MODE === "failure") {
       fs.writeSync(2, "stub failed\\n");
       process.exit(3);
@@ -72,29 +141,65 @@ function setup(t) {
     }
   `);
 
-  function run(args, mode = "success") {
-    const result = spawnSync(wrapper, args, {
+  function runOptions(mode) {
+    return {
       ...capture,
       cwd: tmp,
       env: {
         ...process.env,
         TMPDIR: tmp,
+        ...(mode.startsWith("broker-") ? { CLAUDE_PLUGIN_DATA: path.join(tmp, "plugin data") } : {}),
         CODEX_LANE_COMPANION: companion,
         CODEX_LANE_STATE: state,
         STUB_ARGV_FILE: argvFile,
+        STUB_BROKER_FIXTURE: fixturePath,
         STUB_MODE: mode
       }
-    });
+    };
+  }
+
+  function run(args, mode = "success") {
+    const result = spawnSync(wrapper, args, runOptions(mode));
     assert.ifError(result.error);
     return result;
   }
 
+  async function assertBrokerCleaned() {
+    const { pid, sessionDir, snapshots } = readFixture();
+    const result = spawnSync(process.execPath, [companion, "inspect-broker", cwd], runOptions("broker-inspect"));
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout), null);
+    assert.ok(!fs.existsSync(sessionDir), sessionDir);
+    await waitFor(() => !isRunning(pid));
+    for (const [file, before] of snapshots) assert.equal(fs.readFileSync(file, "utf8"), before);
+  }
+
   return {
-    tmp, cwd, prompt, argvFile, state, run,
+    tmp, cwd, prompt, argvFile, state, run, runOptions, fixturePath, assertBrokerCleaned,
     task: ["task", "--cwd", cwd, "--prompt-file", prompt],
     readArgv: () => JSON.parse(fs.readFileSync(argvFile, "utf8"))
   };
 }
+
+for (const [mode, code] of [["broker-success", 0], ["broker-failure", 3]]) {
+  test(`tears down the workspace broker after companion exit ${code} and preserves jobs`, async (t) => {
+    const { run, task, assertBrokerCleaned } = setup(t);
+    const result = run(task, mode);
+    assert.equal(result.status, code, result.stderr);
+    await assertBrokerCleaned();
+  });
+}
+
+test("tears down the broker when SIGTERM interrupts the companion", async (t) => {
+  const { task, runOptions, fixturePath, assertBrokerCleaned } = setup(t);
+  const child = spawn(wrapper, task, { ...runOptions("broker-wait"), stdio: "ignore" });
+  const exited = once(child, "exit", { signal: AbortSignal.timeout(5000) });
+  await waitFor(() => fs.existsSync(fixturePath));
+  child.kill("SIGTERM");
+  assert.deepEqual(await exited, [143, null]);
+  await assertBrokerCleaned();
+});
 
 function savedOutput(result, state) {
   const resultPath = result.stdout.match(/^result: (.+)$/m)?.[1];

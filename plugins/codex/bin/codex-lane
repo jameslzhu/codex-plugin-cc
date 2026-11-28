@@ -116,11 +116,52 @@ try {
 JS
 }
 
+cleanup_broker() {
+  local exit_status=$?
+  trap '' HUP INT TERM
+  local child=${companion_pid-${!:-}}
+  if [[ -n $child ]]; then
+    kill -TERM "$child" 2>/dev/null || :
+    wait "$child" 2>/dev/null || :
+  fi
+  node --input-type=module - "$plugin_root" "$cwd" <<'JS' || :
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [root, cwdArg] = process.argv.slice(2);
+const lib = pathToFileURL(`${root}/scripts/lib/`);
+const { loadBrokerSession, sendBrokerShutdown, teardownBrokerSession, clearBrokerSession } =
+  await import(new URL("broker-lifecycle.mjs", lib));
+const { terminateProcessTree } = await import(new URL("process.mjs", lib));
+const cwd = path.resolve(cwdArg);
+const session = loadBrokerSession(cwd);
+if (session) {
+  try {
+    if (session.endpoint) await sendBrokerShutdown(session.endpoint);
+  } finally {
+    try {
+      teardownBrokerSession({ ...session, killProcess: terminateProcessTree });
+    } finally {
+      clearBrokerSession(cwd);
+    }
+  }
+}
+JS
+  return "$exit_status"
+}
+
 started=$EPOCHREALTIME
-if node -- "$companion" "${args[@]}" > "$result"; then
-  :
-else
-  status=$?
+unset -v companion_pid
+trap cleanup_broker EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+node -- "$companion" "${args[@]}" <&0 > "$result" &
+companion_pid=$!
+status=0
+wait "$companion_pid" || status=$?
+companion_pid=
+if ((status != 0)); then
   printf 'codex-lane: companion exited with status %s\n' "$status" >&2
   report_failure
   exit "$status"
