@@ -41,12 +41,12 @@ when the wrapper exits non-zero, or when a failure matches step 5.
 
 ## Review
 
-`codex-lane adversarial-review --cwd <dir> [--base <ref>] <focus>` is
-read-only and returns schema findings; the focus text is the review
-question. Do not pass `--effort`.
+A review is a read-only `codex-lane task` (no `--write`) with `--cwd` set to
+the checkout under review. Write its `ASSIGNMENT` from `subpowers:reviewer`;
+the plugin adds no review prompt of its own.
 
 ## Defaults
 
-`task` runs `gpt-6.2-sol` at medium effort and `adversarial-review` runs
-`gpt-6.2-astra`; `--model` overrides both, `--effort` overrides `task`. The
-wrapper refuses `--write` outside a linked worktree. Use one lane per worktree.
+`task` runs `gpt-6.2-sol` at medium effort; `--model` and `--effort`
+override. The wrapper refuses `--write` outside a linked worktree. Use one
+lane per worktree.

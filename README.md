@@ -33,8 +33,8 @@ back, not only what it may touch.
   Coordinator's checkout.
 - Codex runs under the Subpowers worker contract, loaded natively, not pasted
   into each prompt.
-- Codex can also review, through the runtime's `adversarial-review` and its
-  findings schema.
+- Codex can also review, through the same lane: a read-only `codex-lane task`
+  whose `ASSIGNMENT` Claude writes from `subpowers:reviewer`.
 - Taking a new upstream version is a `git merge upstream/main` that conflicts
   only in wrapper files.
 
@@ -44,6 +44,8 @@ back, not only what it may touch.
 - Codex as Coordinator or Director, or Codex writing skills, contracts or
   user-facing reports.
 - The upstream stop-time review gate.
+- Prompts or review logic in the plugin. The wrapper passes Claude's
+  `ASSIGNMENT` to Codex unchanged; prompting lives in Subpowers.
 
 ## Anti-goals
 
@@ -73,9 +75,8 @@ These are failures even if everything else works.
   (`.git/worktrees/<name>/index.lock`: read-only file system) and the network
   was unreachable. So Codex leaves changes uncommitted, and any check that
   needs the network belongs to Claude.
-- Only `adversarial-review` uses `schemas/review-output.schema.json` and takes
-  focus text. The native `review` returns free text, rejects focus text, and
-  neither accepts `--effort`.
+- The runtime's own review commands bring their own prompts and output
+  schema, so the lane does not expose them.
 
 ## Approaches considered
 
@@ -96,8 +97,8 @@ These are failures even if everything else works.
 ```text
 plugins/codex/                  path kept for clean merges
   .claude-plugin/plugin.json    name: codex
-  scripts/, schemas/, prompts/  upstream, unchanged
-  bin/codex-lane                thin wrapper: run task or review, project the result
+  scripts/, schemas/, prompts/  upstream, unchanged (schemas/ and prompts/ unused)
+  bin/codex-lane                thin wrapper: run task, project the result
   skills/delegating-to-codex/   the Coordinator's handoff procedure
   hooks/hooks.json              SessionStart/SessionEnd lifecycle only
 README.md                       this file
@@ -115,14 +116,13 @@ repeated here.
 
 ### Wrapper: `bin/codex-lane`
 
-- `task` and `adversarial-review` pass through to `scripts/codex-companion.mjs`
-  with `--json`. Defaults, overridable: `task` gets `--model gpt-6.2-sol
-  --effort medium`; `adversarial-review` gets `--model gpt-6.2-astra` and no
-  `--effort`.
+- Accepts only `--which` and `task`; anything else exits 2. `task` passes
+  through to `scripts/codex-companion.mjs` with `--json`. Defaults,
+  overridable: `--model gpt-6.2-sol --effort medium`.
 - It saves the full JSON outside the worktree and prints a projection:
   `status:`, `thread:`, `result:` (path to the full JSON), a
-  `--- final message ---` block, and for `task` a `--- changes ---` block
-  with `git status --porcelain` and `git diff --stat`.
+  `--- final message ---` block, and a `--- changes ---` block with
+  `git status --porcelain` and `git diff --stat`.
 - It refuses `--write` unless `--cwd` is a linked worktree, which enforces
   the worktree anti-goal. `--which` prints the resolved companion path.
 - On any failure it prints the error, the saved result path, the newest
@@ -144,12 +144,11 @@ Subpowers' Codex plugin is installed into Codex, so Codex loads
 Codex's final message; the worker contract sets its length and the skill asks
 for under 20 lines.
 
-### Review lane
+### Review
 
-`codex-lane adversarial-review [--base <ref>] <focus>` returns schema
-findings, with the review question as focus text. The native `review` is left
-out because it returns free text and takes no focus; adding it is a one-line
-passthrough.
+A review is a read-only `codex-lane task` (no `--write`) whose `ASSIGNMENT`
+Claude writes from `subpowers:reviewer`. Review prompting lives in Subpowers,
+not in this plugin.
 
 ### State dir and SessionEnd
 
@@ -203,8 +202,10 @@ the description and version (`1.0.6-subpowers.1`) in
 shuts down brokers and removes temp directories after each test file.
 Nothing is renamed. LICENSE and NOTICE are kept.
 
-`prompts/` stays whole because the review path loads it. The runtime's
-`setup --enable-review-gate` and `stop-review-gate-hook.mjs` remain in
+`prompts/` and `schemas/` are kept byte-identical to upstream so merges stay
+clean, but nothing in the fork uses them: the wrapper accepts only `--which`
+and `task`, so the runtime's review commands are unreachable from the lane.
+The runtime's `setup --enable-review-gate` and `stop-review-gate-hook.mjs` remain in
 `scripts/` but do nothing without the `Stop` hook, so the stop-time gate is
 not available; do not enable it.
 
@@ -225,8 +226,6 @@ Run the tests with the three variables unset: inside a Claude Code session
 they point at an installed plugin's state and make three or four upstream
 status, result and state-dir tests fail, because those assume the variables
 are unset. The lane's own tests do not depend on them.
-Re-check that `prompts/` and `schemas/` still match what the wrapper expects
-after a merge that changes them.
 
 ## Known issues
 

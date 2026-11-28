@@ -9,6 +9,10 @@
   Coordinators. The wrapper stops the workspace's broker after each run.
 - `tests/helpers.mjs` shuts down brokers and removes temp directories after
   each test file, so `npm test` no longer leaves processes or directories.
+- The wrapper accepts only `--which` and `task`: the review
+  subcommand and its review model default are removed so the plugin carries
+  no prompting. A review is a read-only `task` with a Subpowers reviewer
+  `ASSIGNMENT`. `schemas/` and `prompts/` stay byte-identical but unused.
 - Set the plugin version to `1.0.6-subpowers.1`.
 - Replace `README.md` with the lane design and fork notes; update the plugin
   description. Runtime files are unchanged from upstream.
