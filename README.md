@@ -148,7 +148,27 @@ findings, with the review question as focus text. The native `review` is left
 out because it returns free text and takes no focus; adding it is a one-line
 passthrough.
 
-State dir and SessionEnd: TBD (Task 5)
+### State dir and SessionEnd
+
+Observed 2026-11-28 with Claude Code 2.1.332, loading the fork with
+`claude -p --plugin-dir` and starting `codex-lane task` in background Bash:
+
+- Inside a Claude Code session, the `SessionStart` hook writes
+  `CLAUDE_PLUGIN_DATA` into the session environment, so the wrapper's jobs
+  use the same state dir as the hooks:
+  `$CLAUDE_PLUGIN_DATA/state/<workspace>-<hash>`. Outside a session the
+  wrapper falls back to `$TMPDIR/codex-companion`. Both the wrapper and the
+  hooks key state by workspace, and a lane's workspace is its worktree.
+- `SessionEnd` looks for jobs and a broker under the session's own `cwd`, not
+  under the lane's `--cwd`, so it does not find a worktree's job.
+- A run still does not outlive its session. Interrupting `claude -p` (it
+  does not exit on its own while a background command runs) ended the
+  wrapper, companion, broker and Codex process within a second, left no
+  broker, and never produced the task's output file. The job record stayed
+  `running` with a dead pid. Whether the hook or Claude Code killed the
+  processes was not separated.
+- `codex-lane task --resume-last` found the previous thread in the same
+  worktree and state dir.
 
 ## Differences from upstream
 
@@ -196,9 +216,10 @@ after a merge that changes them.
 
 ## Known issues
 
-- Upstream's tests can leave fake app-server processes running
-  (`node /tmp/codex-plugin-test-*/codex app-server`). This is an upstream
-  problem, not caused by the fork; kill them by hand if they pile up.
+- Upstream's tests leave brokers and fake app-server processes running
+  (`node /tmp/codex-plugin-test-*/codex app-server`) plus temp directories.
+  This is an upstream problem. The fork's `tests/helpers.mjs` tears them down
+  after each test file; upstream does not.
 
 ## Install
 
