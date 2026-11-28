@@ -1,0 +1,47 @@
+---
+name: delegating-to-codex
+description: Use when a Coordinator hands one bounded implementation or review to Codex through `codex-lane`, so Codex spends the tokens and Claude keeps planning and acceptance.
+---
+
+# Delegating to Codex
+
+Use `subpowers:using-subpowers` for the `ASSIGNMENT` and `HANDOFF` fields.
+Codex loads `subpowers:worker` itself. Send your constraints as written:
+paraphrasing or softening them is the main way this goes wrong.
+
+## Implementation
+
+1. Write an `ASSIGNMENT` (Role: worker) to a file outside the worktree:
+   objective, owned files, exclusions, interfaces to keep, and the commands
+   that define done. Write stubs or types first when an interface matters.
+   Done commands must run offline with dependencies installed. Tell Codex to
+   leave changes uncommitted and to keep the `HANDOFF` under 20 lines.
+2. Create the lane's worktree (`subpowers:worktree-layout`) and install
+   dependencies there.
+3. Run `codex-lane task --write --cwd <worktree> --prompt-file <file>` in
+   Bash with `run_in_background` unless it will finish in a few minutes.
+   Bash notifies you on exit; do not poll. Never pass `--background`. A run
+   lasts at most about two hours and dies with your session.
+4. Read only the printed projection: status, final message, changes. Open the
+   `result:` JSON only when the projection is missing or looks wrong.
+5. Re-run the done commands yourself, plus any network checks. Codex has no
+   network and cannot commit, so a Codex failure naming the network or a
+   read-only path is a sandbox artifact until you reproduce it. Read full
+   diffs only for interface files, files outside the owned list, or failures.
+6. Commit the accepted changes in the worktree with your attribution and
+   merge. Otherwise send one follow-up with `--resume-last` and a short
+   prompt, or take the work over.
+
+Treat the run as `needs-review` when the final message is not a `HANDOFF`,
+when the wrapper exits non-zero, or when a failure matches step 5.
+
+## Review
+
+`codex-lane adversarial-review --cwd <dir> [--base <ref>] <focus>` is
+read-only and returns schema findings; the focus text is the review
+question. Do not pass `--effort`.
+
+## Defaults
+
+`task` runs `gpt-6.2-sol` at medium effort; `--model` and `--effort`
+override. The wrapper refuses `--write` outside a linked worktree.

@@ -1,320 +1,211 @@
-# Codex plugin for Claude Code
+# Codex lane for Claude Code
 
-Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex.
+A fork of [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc)
+(base `db52e28f4d9ded852ab3942cea316258ae4ef346`, plugin 1.0.6, Apache-2.0)
+that lets a Claude Code Coordinator hand one bounded task to Codex and read
+back a short result. Public fork: `jameslzhu/codex-plugin-cc`.
 
-This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
-they already have.
+The upstream runtime (`scripts/`, `schemas/`, `prompts/`) is unchanged. Only
+the Claude-facing wrapper is replaced. The plugin keeps the name `codex`.
 
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
+## Intent
 
-## What You Get
+The author runs two plans: Claude Pro and a cheap Codex plan. Claude usage is
+the scarce one. The aim is to move token-heavy work (reading code, editing,
+running tests, retrying) onto Codex, and spend Claude where it adds most:
+translating intent, planning, setting boundaries, and accepting or rejecting
+results.
 
-- `/codex:review` for a normal read-only Codex review
-- `/codex:adversarial-review` for a steerable challenge review
-- `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
+The split follows evidence. Subpowers 0.4 is a Claude rewrite of Codex-written
+skills that Codex could not tighten itself; the role skills shrank 45-60% by
+stating each rule once and pointing to the shared contract. So Claude owns
+anything other agents or people depend on reading: skills, contracts,
+interfaces, plans, reports. Codex implements behind those.
 
-## Requirements
+Supervision also costs Claude tokens, so the design bounds what Codex sends
+back, not only what it may touch.
 
-- **ChatGPT subscription (incl. Free) or OpenAI API key.**
-  - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
-- **Node.js 18.18 or later**
+## Goals
+
+- One command hands one bounded implementation task to Codex and returns a
+  short `HANDOFF`, the touched files and the check results.
+- Codex works in a worktree the Coordinator created, never in the
+  Coordinator's checkout.
+- Codex runs under the Subpowers worker contract, loaded natively, not pasted
+  into each prompt.
+- Codex can also review, through the runtime's `adversarial-review` and its
+  findings schema.
+- Taking a new upstream version is a `git merge upstream/main` that conflicts
+  only in wrapper files.
+
+## Non-goals
+
+- Changing the upstream runtime.
+- Codex as Coordinator or Director, or Codex writing skills, contracts or
+  user-facing reports.
+- The upstream stop-time review gate.
+
+## Anti-goals
+
+These are failures even if everything else works.
+
+- Claude reads Codex's full transcript or progress stream in normal use.
+- Constraints are rewritten or softened between Claude and Codex.
+- Codex edits outside its worktree, or the Coordinator's checkout changes
+  without the Coordinator merging it.
+- The fork drifts so far from upstream that updates need manual merging.
+
+## Constraints that shaped the design
+
+- The runtime's `task` takes `--cwd`, `--prompt-file`, `--write`
+  (workspace-write sandbox, otherwise read-only), `--json`, `--background`,
+  `--model`, `--effort`, `--resume-last`. Its JSON result is
+  `{status, threadId, rawOutput, touchedFiles, reasoningSummary}`; `rawOutput`
+  is Codex's final message. `touchedFiles` lists only patch edits, not files
+  created through the shell.
+- The runtime's `--background` detaches and returns a job id; results then
+  come only from `status` and `result`, which costs Claude tokens to poll.
+  The lane runs `task` in the foreground instead and relies on Claude Code's
+  background Bash. A run lasts at most about two hours, and the upstream
+  SessionEnd hook ends it with the Claude session.
+- Tasks run with `approvalPolicy: never`. Spike, 2026-11-28, in a linked
+  worktree: Codex could create files, but `git commit` failed
+  (`.git/worktrees/<name>/index.lock`: read-only file system) and the network
+  was unreachable. So Codex leaves changes uncommitted, and any check that
+  needs the network belongs to Claude.
+- Only `adversarial-review` uses `schemas/review-output.schema.json` and takes
+  focus text. The native `review` returns free text, rejects focus text, and
+  neither accepts `--effort`.
+
+## Approaches considered
+
+1. **Keep the runtime, rewrite the wrapper, in a git fork.** Chosen. Upstream
+   merges stay clean; only about 1,000 lines of opinionated agent, command,
+   skill and hook text are replaced.
+2. **Full rework, runtime included.** Most control, but about 5,400 lines of
+   protocol code to maintain against a fast-moving CLI. Rejected on
+   maintenance cost.
+3. **No fork; a Subpowers agent calling the installed upstream script.**
+   Least code, but it depends on a versioned cache path, and the upstream
+   wrapper keeps prompting Claude to delegate proactively. Rejected.
+
+## Design
+
+### Layout
+
+```text
+plugins/codex/                  path kept for clean merges
+  .claude-plugin/plugin.json    name: codex
+  scripts/, schemas/, prompts/  upstream, unchanged
+  bin/codex-lane                thin wrapper: run task or review, project the result
+  skills/delegating-to-codex/   the Coordinator's handoff procedure
+  hooks/hooks.json              SessionStart/SessionEnd lifecycle only
+README.md                       this file
+```
+
+### Claude side
+
+The `delegating-to-codex` skill is the handoff procedure: write an
+`ASSIGNMENT`, create a worktree, run the wrapper, read only the projection,
+re-run the checks, then merge, follow up once, or take over. It is for a
+Coordinator working in its own context, so there is no subagent and no extra
+model hop to rewrite the prompt. The `ASSIGNMENT` and `HANDOFF` contract
+lives in `subpowers:using-subpowers` and `subpowers:worker`; it is not
+repeated here.
+
+### Wrapper: `bin/codex-lane`
+
+- `task` and `adversarial-review` pass through to `scripts/codex-companion.mjs`
+  with `--json`. Defaults, overridable: `task` gets `--model gpt-6.2-sol
+  --effort medium`; `adversarial-review` gets `--model gpt-6.2-astra` and no
+  `--effort`.
+- It saves the full JSON outside the worktree and prints a projection:
+  `status:`, `thread:`, `result:` (path to the full JSON), a
+  `--- final message ---` block, and for `task` a `--- changes ---` block
+  with `git status --porcelain` and `git diff --stat`.
+- It refuses `--write` unless `--cwd` is a linked worktree, which enforces
+  the worktree anti-goal. `--which` prints the resolved companion path.
+- If the companion fails or prints non-JSON, it prints the error and the
+  saved path, exits non-zero, and prints no projection.
+- Environment: `CODEX_LANE_COMPANION` overrides the companion path (tests);
+  `CODEX_LANE_STATE` overrides the save directory (default
+  `${XDG_STATE_HOME:-$HOME/.local/state}/codex-lane/`).
+
+### Codex side
+
+Subpowers' Codex plugin is installed into Codex, so Codex loads
+`subpowers:worker` and the shared contract natively. The `HANDOFF` is
+Codex's final message; the worker contract sets its length and the skill asks
+for under 20 lines.
+
+### Review lane
+
+`codex-lane adversarial-review [--base <ref>] <focus>` returns schema
+findings, with the review question as focus text. The native `review` is left
+out because it returns free text and takes no focus; adding it is a one-line
+passthrough.
+
+State dir and SessionEnd: TBD (Task 5)
+
+## Differences from upstream
+
+Deleted:
+
+- `plugins/codex/agents/codex-rescue.md`
+- `plugins/codex/commands/` (all eight commands)
+- `plugins/codex/skills/codex-cli-runtime`, `gpt-5-4-prompting`,
+  `codex-result-handling`
+- the `Stop` entry in `plugins/codex/hooks/hooks.json`, and the test cases
+  that read the deleted files or the upstream README
+
+Added:
+
+- `plugins/codex/bin/codex-lane` and `tests/codex-lane.test.mjs`
+- `plugins/codex/skills/delegating-to-codex/SKILL.md`
+- this README and a fork entry in `plugins/codex/CHANGELOG.md`
+
+Changed: `plugins/codex/hooks/hooks.json` (description and `Stop` removal) and
+the description in `plugins/codex/.claude-plugin/plugin.json`. Nothing is
+renamed. LICENSE and NOTICE are kept.
+
+`prompts/` stays whole because the review path loads it. The runtime's
+`setup --enable-review-gate` and `stop-review-gate-hook.mjs` remain in
+`scripts/` but do nothing without the `Stop` hook, so the stop-time gate is
+not available; do not enable it.
+
+## Merging upstream
+
+```bash
+git fetch upstream
+git merge upstream/main
+env -u CLAUDE_PLUGIN_DATA -u CODEX_COMPANION_SESSION_ID \
+    -u CODEX_COMPANION_TRANSCRIPT_PATH npm test
+git diff --quiet upstream/main -- plugins/codex/scripts plugins/codex/schemas \
+    plugins/codex/prompts LICENSE NOTICE
+```
+
+Resolve conflicts only in wrapper files (the list above). The last command
+must exit 0; if it does not, a runtime file diverged and the merge is wrong.
+Run the tests with the three variables unset: inside a Claude Code session
+they point at an installed plugin's state and make four state-dir tests fail.
+Re-check that `prompts/` and `schemas/` still match what the wrapper expects
+after a merge that changes them.
+
+## Known issues
+
+- Upstream's tests can leave fake app-server processes running
+  (`node /tmp/codex-plugin-test-*/codex app-server`). This is an upstream
+  problem, not caused by the fork; kill them by hand if they pile up.
 
 ## Install
 
-Add the marketplace in Claude Code:
-
-```bash
-/plugin marketplace add openai/codex-plugin-cc
-```
-
-Install the plugin:
-
-```bash
-/plugin install codex@openai-codex
-```
-
-Reload plugins:
-
-```bash
-/reload-plugins
-```
-
-Then run:
-
-```bash
-/codex:setup
-```
-
-`/codex:setup` will tell you whether Codex is ready. If Codex is missing and npm is available, it can offer to install Codex for you.
-
-If you prefer to install Codex yourself, use:
-
-```bash
-npm install -g @openai/codex
-```
-
-If Codex is installed but not logged in yet, run:
-
-```bash
-!codex login
-```
-
-After install, you should see:
-
-- the slash commands listed below
-- the `codex:codex-rescue` subagent in `/agents`
-
-One simple first run is:
-
-```bash
-/codex:review --background
-/codex:status
-/codex:result
-```
-
-## Usage
-
-### `/codex:review`
-
-Runs a normal Codex review on your current work. It gives you the same quality of code review as running `/review` inside Codex directly.
-
-> [!NOTE]
-> Code review especially for multi-file changes might take a while. It's generally recommended to run it in the background.
-
-Use it when you want:
-
-- a review of your current uncommitted changes
-- a review of your branch compared to a base branch like `main`
-
-Use `--base <ref>` for branch review. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
-
-Examples:
-
-```bash
-/codex:review
-/codex:review --base main
-/codex:review --background
-```
-
-This command is read-only and will not perform any changes. When run in the background you can use [`/codex:status`](#codexstatus) to check on the progress and [`/codex:cancel`](#codexcancel) to cancel the ongoing task.
-
-### `/codex:adversarial-review`
-
-Runs a **steerable** review that questions the chosen implementation and design.
-
-It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
-
-It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags.
-
-Use it when you want:
-
-- a review before shipping that challenges the direction, not just the code details
-- review focused on design choices, tradeoffs, hidden assumptions, and alternative approaches
-- pressure-testing around specific risk areas like auth, data loss, rollback, race conditions, or reliability
-
-Examples:
-
-```bash
-/codex:adversarial-review
-/codex:adversarial-review --base main challenge whether this was the right caching and retry design
-/codex:adversarial-review --background look for race conditions and question the chosen approach
-```
-
-This command is read-only. It does not fix code.
-
-### `/codex:rescue`
-
-Hands a task to Codex through the `codex:codex-rescue` subagent.
-
-Use it when you want Codex to:
-
-- investigate a bug
-- try a fix
-- continue a previous Codex task
-- take a faster or cheaper pass with a smaller model
-
-> [!NOTE]
-> Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
-
-It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
-
-Examples:
-
-```bash
-/codex:rescue investigate why the tests started failing
-/codex:rescue fix the failing test with the smallest safe patch
-/codex:rescue --resume apply the top fix from the last run
-/codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky integration test
-/codex:rescue --model spark fix the issue quickly
-/codex:rescue --background investigate the regression
-```
-
-You can also just ask for a task to be delegated to Codex:
-
-```text
-Ask Codex to redesign the database connection to be more resilient.
-```
-
-**Notes:**
-
-- if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
-- if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
-- follow-up rescue requests can continue the latest Codex task in the repo
-
-### `/codex:transfer`
-
-Creates a persistent Codex thread from the current Claude Code session and prints a `codex resume <session-id>` command.
-
-Use it when you started a debugging or implementation conversation in Claude Code and want to continue that same context directly in Codex.
-
-Examples:
-
-```bash
-/codex:transfer
-/codex:transfer --source ~/.claude/projects/-Users-me-repo/<session-id>.jsonl
-```
-
-The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
-
-### `/codex:status`
-
-Shows running and recent Codex jobs for the current repository.
-
-Examples:
-
-```bash
-/codex:status
-/codex:status task-abc123
-```
-
-Use it to:
-
-- check progress on background work
-- see the latest completed job
-- confirm whether a task is still running
-
-### `/codex:result`
-
-Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
-
-Examples:
-
-```bash
-/codex:result
-/codex:result task-abc123
-```
-
-### `/codex:cancel`
-
-Cancels an active background Codex job.
-
-Examples:
-
-```bash
-/codex:cancel
-/codex:cancel task-abc123
-```
-
-### `/codex:setup`
-
-Checks whether Codex is installed and authenticated.
-If Codex is missing and npm is available, it can offer to install Codex for you.
-
-You can also use `/codex:setup` to manage the optional review gate.
-
-#### Enabling review gate
-
-```bash
-/codex:setup --enable-review-gate
-/codex:setup --disable-review-gate
-```
-
-When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted Codex review based on Claude's response. If that review finds issues, the stop is blocked so Claude can address them first.
-
-> [!WARNING]
-> The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
-
-## Typical Flows
-
-### Review Before Shipping
-
-```bash
-/codex:review
-```
-
-### Hand A Problem To Codex
-
-```bash
-/codex:rescue investigate why the build is failing in CI
-```
-
-### Start Something Long-Running
-
-```bash
-/codex:adversarial-review --background
-/codex:rescue --background investigate the flaky test
-```
-
-Then check in with:
-
-```bash
-/codex:status
-/codex:result
-```
-
-## Codex Integration
-
-The Codex plugin wraps the [Codex app server](https://developers.openai.com/codex/app-server). It uses the global `codex` binary installed in your environment and [applies the same configuration](https://developers.openai.com/codex/config-basic).
-
-### Common Configurations
-
-If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-5.4-mini` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
-
-```toml
-model = "gpt-5.4-mini"
-model_reasoning_effort = "high"
-```
-
-Your configuration will be picked up based on:
-
-- user-level config in `~/.codex/config.toml`
-- project-level overrides in `.codex/config.toml`
-- project-level overrides only load when the [project is trusted](https://developers.openai.com/codex/config-advanced#project-config-files-codexconfigtoml)
-
-Check out the Codex docs for more [configuration options](https://developers.openai.com/codex/config-reference).
-
-### Moving The Work Over To Codex
-
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
-
-This way you can review the Codex work or continue the work there.
-
-## FAQ
-
-### Do I need a separate Codex account for this plugin?
-
-If you are already signed into Codex on this machine, that account should work immediately here too. This plugin uses your local Codex CLI authentication.
-
-If you only use Claude Code today and have not used Codex yet, you will also need to sign in to Codex with either a ChatGPT account or an API key. [Codex is available with your ChatGPT subscription](https://developers.openai.com/codex/pricing/), and [`codex login`](https://developers.openai.com/codex/cli/reference/#codex-login) supports both ChatGPT and API key sign-in. Run `/codex:setup` to check whether Codex is ready, and use `!codex login` if it is not.
-
-### Does the plugin use a separate Codex runtime?
-
-No. This plugin delegates through your local [Codex CLI](https://developers.openai.com/codex/cli/) and [Codex app server](https://developers.openai.com/codex/app-server/) on the same machine.
-
-That means:
-
-- it uses the same Codex install you would use directly
-- it uses the same local authentication state
-- it uses the same repository checkout and machine-local environment
-
-### Will it use the same Codex config I already have?
-
-Yes. If you already use Codex, the plugin picks up the same [configuration](#common-configurations).
-
-### Can I keep using my current API key or base URL setup?
-
-Yes. Because the plugin uses your local Codex CLI, your existing sign-in method and config still apply.
-
-If you need to point the built-in OpenAI provider at a different endpoint, set `openai_base_url` in your [Codex config](https://developers.openai.com/codex/config-advanced/#config-and-state-locations).
+The fork is installed through an entry in the author's `jamzhu` marketplace
+as `codex@jamzhu`. It registers the same `codex:` names as
+`codex@openai-codex`, so disable the upstream plugin before enabling it.
+Codex must be installed and logged in (`npm install -g @openai/codex`, then
+`codex login`); Node.js 18.18 or later.
+
+## License
+
+Apache-2.0, as upstream; see `LICENSE` and `NOTICE`. Changed files are listed
+under "Differences from upstream" and in `plugins/codex/CHANGELOG.md`.
