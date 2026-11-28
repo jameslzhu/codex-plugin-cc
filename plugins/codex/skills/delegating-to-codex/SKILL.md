@@ -42,8 +42,9 @@ when the wrapper exits non-zero, or when a failure matches step 5.
 ## Review
 
 A review is a read-only `codex-lane task` (no `--write`) with `--cwd` set to
-the checkout under review. Write its `ASSIGNMENT` from `subpowers:reviewer`;
-the plugin adds no review prompt of its own.
+the checkout under review. Write its `ASSIGNMENT` from `subpowers:reviewer`,
+or `subpowers:security-reviewer` for a security or adversarial review; the
+plugin adds no review prompt of its own.
 
 ## Defaults
 
